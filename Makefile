@@ -65,6 +65,12 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
+SCHEDULER ?= RR
+CFLAGS += -DSCHED_$(SCHEDULER)
+
+ifeq ($(MLFQ_TRACE),1)
+CFLAGS += -DMLFQ_TRACE
+endif
 CFLAGS += -march=rv64gc
 CFLAGS += -std=gnu99
 CFLAGS += -MD
@@ -133,6 +139,7 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 UPROGS=\
         $U/_ps\
         $U/_getprocstest\
+	$U/_mlfqtest\
 	$U/_cat\
 	$U/_echo\
 	$U/_forktest\

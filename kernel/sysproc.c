@@ -121,3 +121,16 @@ sys_getprocs(void)
 
     return getprocs(addr, max);
 }
+
+
+uint64
+sys_setburst(void)
+{
+  int pid, burst, confidence;
+
+  argint(0, &pid);
+  argint(1, &burst);
+  argint(2, &confidence);
+
+  return setburst(pid, burst, confidence);
+}

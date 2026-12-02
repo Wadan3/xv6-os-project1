@@ -82,7 +82,7 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (which_dev == 2 && sched_timer_tick())
     yield();
 
   prepare_return();
@@ -154,7 +154,7 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0 && sched_timer_tick())
     yield();
 
   // the yield() may have caused some traps to occur,
@@ -168,7 +168,10 @@ clockintr()
 {
   if (cpuid() == 0) {
     acquire(&tickslock);
-    ticks++;
+    __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
+#if defined(SCHED_MLFQ)
+    mlfq_aging(__atomic_load_n(&ticks, __ATOMIC_RELAXED));
+#endif
     wakeup(&ticks);
     release(&tickslock);
   }

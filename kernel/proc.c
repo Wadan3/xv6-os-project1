@@ -124,6 +124,13 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  p->queue = QUEUE_FCFS;
+p->arrival_time = 0;
+p->waiting_time = 0;
+p->burst_time = DEFAULT_BURST;
+p->confidence = DEFAULT_CONFIDENCE;
+p->quantum_ticks = 0;
+
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -222,10 +229,12 @@ userinit(void)
   struct proc *p;
 
   p = allocproc();
+  p->queue = QUEUE_RR;
   initproc = p;
 
   p->cwd = namei("/");
 
+  p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -299,6 +308,7 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  np->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -432,6 +442,11 @@ scheduler(void)
   struct proc *p;
   struct cpu *c = mycpu();
 
+#if defined(SCHED_MLFQ)
+  int rr_next = 0;
+  uint sjf_seed = 1U + (uint)(c - cpus);
+#endif
+
   c->proc = 0;
   for (;;) {
     // The most recent process to run may have had interrupts
@@ -443,6 +458,180 @@ scheduler(void)
     intr_off();
 
     int found = 0;
+
+#if defined(SCHED_MLFQ)
+
+    int retry = 0;
+
+    for (int q = QUEUE_RR;
+         q <= QUEUE_FCFS && !found && !retry; q++) {
+      int sjf_index = -1;
+      int sjf_pid = -1;
+      int sjf_burst = 0;
+      int sjf_confidence = 0;
+
+      if (q == QUEUE_SJF) {
+        struct sjf_candidate {
+          int index;
+          int pid;
+          int burst;
+          int confidence;
+        };
+
+        struct sjf_candidate candidates[NPROC];
+        int count = 0;
+
+        for (int j = 0; j < NPROC; j++) {
+          struct proc *candidate = &proc[j];
+
+          acquire(&candidate->lock);
+
+          if (candidate->state == RUNNABLE &&
+              candidate->queue == QUEUE_SJF) {
+            candidates[count].index = j;
+            candidates[count].pid = candidate->pid;
+            candidates[count].burst = candidate->burst_time;
+            candidates[count].confidence = candidate->confidence;
+            count++;
+          }
+
+          release(&candidate->lock);
+        }
+
+        for (int j = 1; j < count; j++) {
+          struct sjf_candidate key = candidates[j];
+          int k = j - 1;
+
+          while (k >= 0 &&
+                 (candidates[k].burst > key.burst ||
+                  (candidates[k].burst == key.burst &&
+                   candidates[k].pid > key.pid))) {
+            candidates[k + 1] = candidates[k];
+            k--;
+          }
+
+          candidates[k + 1] = key;
+        }
+
+        for (int j = 0; j < count; j++) {
+          sjf_seed = 1664525U * sjf_seed + 1013904223U;
+          uint random = sjf_seed % 100;
+
+#ifdef MLFQ_TRACE
+          printk("SJF: PID=%d BURST=%d CONF=%d RANDOM=%d LAST=%d\n",
+                 candidates[j].pid,
+                 candidates[j].burst,
+                 candidates[j].confidence,
+                 random,
+                 j == count - 1);
+#endif
+
+          if (j == count - 1 ||
+              random <= (uint)candidates[j].confidence) {
+            sjf_index = candidates[j].index;
+            sjf_pid = candidates[j].pid;
+            sjf_burst = candidates[j].burst;
+            sjf_confidence = candidates[j].confidence;
+            break;
+          }
+        }
+
+        if (sjf_index == -1)
+          continue;
+      }
+
+      int fcfs_index = -1;
+      uint oldest = 0;
+      int oldest_pid = 0;
+
+      if (q == QUEUE_FCFS) {
+        for (int j = 0; j < NPROC; j++) {
+          struct proc *candidate = &proc[j];
+
+          acquire(&candidate->lock);
+
+          if (candidate->state == RUNNABLE &&
+              candidate->queue == QUEUE_FCFS) {
+
+            if (fcfs_index == -1 ||
+                (int)(candidate->arrival_time - oldest) < 0 ||
+                (candidate->arrival_time == oldest &&
+                 candidate->pid < oldest_pid)) {
+
+              fcfs_index = j;
+              oldest = candidate->arrival_time;
+              oldest_pid = candidate->pid;
+            }
+          }
+
+          release(&candidate->lock);
+        }
+
+        if (fcfs_index == -1)
+          continue;
+      }
+
+      int limit = (q == QUEUE_RR) ? NPROC : 1;
+
+      for (int i = 0; i < limit; i++) {
+
+        int index;
+
+        if (q == QUEUE_RR)
+          index = (rr_next + i) % NPROC;
+        else if (q == QUEUE_FCFS)
+          index = fcfs_index;
+        else
+          index = sjf_index;
+
+        p = &proc[index];
+
+        acquire(&p->lock);
+
+        if (p->state != RUNNABLE || p->queue != q ||
+            (q == QUEUE_FCFS &&
+             (p->pid != oldest_pid ||
+              p->arrival_time != oldest)) ||
+            (q == QUEUE_SJF &&
+             (p->pid != sjf_pid ||
+              p->burst_time != sjf_burst ||
+              p->confidence != sjf_confidence))) {
+          release(&p->lock);
+
+          if (q != QUEUE_RR) {
+            retry = 1;
+            break;
+          }
+
+          continue;
+        }
+
+        if (q == QUEUE_RR)
+          rr_next = (index + 1) % NPROC;
+
+        p->state = RUNNING;
+        p->quantum_ticks = 0;
+        p->waiting_time = 0;
+
+        c->proc = p;
+
+        swtch(&c->context, &p->context);
+
+        mycpu()->intena = 0;
+        c->proc = 0;
+
+        release(&p->lock);
+
+        found = 1;
+        break;
+      }
+    }
+
+    if (retry)
+      continue;
+
+#else
+
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
@@ -450,6 +639,8 @@ scheduler(void)
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
+        p->quantum_ticks = 0;
+        p->waiting_time = 0;
         c->proc = p;
         swtch(&c->context, &p->context);
 
@@ -463,6 +654,8 @@ scheduler(void)
       }
       release(&p->lock);
     }
+#endif
+
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
@@ -503,6 +696,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+  p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -588,6 +782,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+        p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
         p->state = RUNNABLE;
       }
     }
@@ -612,6 +807,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+        p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -738,6 +934,10 @@ getprocs(uint64 addr, int max)
                 p->parent ? p->parent->pid : 0;
 
             buf[n].state = p->state;
+            buf[n].queue = p->queue;
+            buf[n].waiting_time = p->waiting_time;
+            buf[n].burst_time = p->burst_time;
+            buf[n].confidence = p->confidence;
             buf[n].sz = p->sz;
 
             safestrcpy(buf[n].name,
@@ -764,4 +964,98 @@ result = copyout(myproc()->pagetable,
         return -1;
 
     return n;
+}
+
+
+int
+sched_timer_tick(void)
+{
+#if defined(SCHED_MLFQ)
+  struct proc *p = myproc();
+  int should_yield = 1;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+
+  if (p->state == RUNNING && p->queue == QUEUE_RR) {
+    p->quantum_ticks++;
+
+#ifdef MLFQ_TRACE
+    printk("RR: PID=%d TICK=%d/%d\n",
+           p->pid, p->quantum_ticks, RR_QUANTUM);
+#endif
+    should_yield = p->quantum_ticks >= RR_QUANTUM;
+  } else if (p->queue == QUEUE_FCFS ||
+             p->queue == QUEUE_SJF) {
+    should_yield = 0;
+  }
+
+  release(&p->lock);
+
+  return should_yield;
+#else
+  return 1;
+#endif
+}
+
+
+void
+mlfq_aging(uint now)
+{
+#if defined(SCHED_MLFQ)
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE) {
+      p->waiting_time++;
+
+      if (p->queue > QUEUE_RR &&
+          p->waiting_time >= AGING_THRESHOLD) {
+
+        p->queue--;
+        p->waiting_time = 0;
+        p->arrival_time = now;
+        p->quantum_ticks = 0;
+      }
+    }
+
+    release(&p->lock);
+  }
+#else
+  (void)now;
+#endif
+}
+
+
+int
+setburst(int pid, int burst, int confidence)
+{
+  struct proc *p;
+
+  if (pid <= 0 || burst <= 0 ||
+      confidence < 0 || confidence > 100)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state != UNUSED &&
+        p->state != ZOMBIE &&
+        p->pid == pid) {
+
+      p->burst_time = burst;
+      p->confidence = confidence;
+
+      release(&p->lock);
+      return 0;
+    }
+
+    release(&p->lock);
+  }
+
+  return -1;
 }

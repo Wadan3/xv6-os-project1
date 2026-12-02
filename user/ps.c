@@ -1,4 +1,3 @@
-
 #include "kernel/types.h"
 #include "kernel/param.h"
 #include "user/user.h"
@@ -29,14 +28,18 @@ main(void)
         exit(1);
     }
 
-    printf("PID\tPPID\tSTATE\t\tSIZE\tNAME\n");
+    printf("PID\tPPID\tSTATE\t\tSIZE\tQUEUE\tWAIT\tBURST\tCONF\tNAME\n");
 
     for (int i = 0; i < n; i++) {
-        printf("%d\t%d\t%s\t%lu\t%s\n",
+        printf("%d\t%d\t%s\t%lu\t%d\t%d\t%d\t%d\t%s\n",
                processes[i].pid,
                processes[i].ppid,
                state_name(processes[i].state),
                processes[i].sz,
+               processes[i].queue,
+               processes[i].waiting_time,
+               processes[i].burst_time,
+               processes[i].confidence,
                processes[i].name);
     }
 

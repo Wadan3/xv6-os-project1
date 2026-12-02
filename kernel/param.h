@@ -12,3 +12,13 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+// MLFQ scheduling parameters
+#define QUEUE_RR 1
+#define QUEUE_SJF 2
+#define QUEUE_FCFS 3
+
+#define RR_QUANTUM 5
+#define AGING_THRESHOLD 800
+
+#define DEFAULT_BURST 2
+#define DEFAULT_CONFIDENCE 50

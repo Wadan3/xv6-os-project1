@@ -52,3 +52,4 @@ void free(void *);
 #include "kernel/pinfo.h"
 
 int getprocs(struct pinfo *, int);
+int setburst(int, int, int);
