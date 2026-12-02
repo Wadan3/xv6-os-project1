@@ -48,3 +48,7 @@ void printf(const char *, ...) __attribute__((format(printf, 1, 2)));
 // umalloc.c
 void *malloc(uint);
 void free(void *);
+
+#include "kernel/pinfo.h"
+
+int getprocs(struct pinfo *, int);

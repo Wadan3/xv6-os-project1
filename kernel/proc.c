@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -700,4 +701,67 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+int
+getprocs(uint64 addr, int max)
+{
+    struct proc *p;
+    struct pinfo *buf;
+    int n = 0;
+    int result;
+
+    if (addr == 0 || max <= 0)
+        return -1;
+
+    if (max > NPROC)
+        max = NPROC;
+
+    if (max * sizeof(struct pinfo) > PGSIZE)
+        return -1;
+
+    buf = (struct pinfo *)kalloc();
+
+    if (buf == 0)
+        return -1;
+
+    memset(buf, 0, PGSIZE);
+
+    acquire(&wait_lock);
+
+    for (p = proc; p < &proc[NPROC] && n < max; p++) {
+        acquire(&p->lock);
+
+        if (p->state != UNUSED) {
+            buf[n].pid = p->pid;
+
+            buf[n].ppid =
+                p->parent ? p->parent->pid : 0;
+
+            buf[n].state = p->state;
+            buf[n].sz = p->sz;
+
+            safestrcpy(buf[n].name,
+                       p->name,
+                       sizeof(buf[n].name));
+
+            n++;
+        }
+
+        release(&p->lock);
+    }
+
+    release(&wait_lock);
+
+result = copyout(myproc()->pagetable,
+                 myproc()->sz,
+                 addr,
+                 (char *)buf,
+                 n * sizeof(struct pinfo));
+
+    kfree(buf);
+
+    if (result < 0)
+        return -1;
+
+    return n;
 }
