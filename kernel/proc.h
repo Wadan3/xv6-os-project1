@@ -96,6 +96,12 @@ int burst_time;
 int confidence;
 int quantum_ticks;
 
+  // CFS scheduling fields
+  int nice;
+  int weight;
+  uint64 vruntime;
+  int cfs_slice;
+
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 

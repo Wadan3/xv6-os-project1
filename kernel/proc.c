@@ -11,6 +11,67 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+#if defined(SCHED_CFS)
+
+static uint64 cfs_min_vruntime = 0;
+
+static void
+cfs_refresh_min(void)
+{
+  uint64 minimum = 0;
+  int found = 0;
+
+  for (int i = 0; i < NPROC; i++) {
+    struct proc *p = &proc[i];
+
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE ||
+        p->state == RUNNING) {
+
+      if (!found || p->vruntime < minimum) {
+        minimum = p->vruntime;
+        found = 1;
+      }
+    }
+
+    release(&p->lock);
+  }
+
+  if (found) {
+    uint64 old = __atomic_load_n(
+        &cfs_min_vruntime, __ATOMIC_RELAXED);
+
+    while (old < minimum) {
+      if (__atomic_compare_exchange_n(
+          &cfs_min_vruntime, &old, minimum,
+          0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        break;
+    }
+  }
+}
+
+#endif
+
+static void
+cfs_place(struct proc *p)
+{
+#if defined(SCHED_CFS)
+
+  if (p->state != RUNNING) {
+    uint64 minimum = __atomic_load_n(
+        &cfs_min_vruntime, __ATOMIC_RELAXED);
+
+    if (p->vruntime < minimum)
+      p->vruntime = minimum;
+  }
+
+#else
+  (void)p;
+#endif
+}
+
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -129,6 +190,11 @@ p->arrival_time = 0;
 p->waiting_time = 0;
 p->burst_time = DEFAULT_BURST;
 p->confidence = DEFAULT_CONFIDENCE;
+
+  p->nice = DEFAULT_NICE;
+  p->weight = DEFAULT_WEIGHT;
+  p->vruntime = 0;
+  p->cfs_slice = CFS_MIN_GRAN;
 p->quantum_ticks = 0;
 
   p->state = USED;
@@ -235,6 +301,7 @@ userinit(void)
   p->cwd = namei("/");
 
   p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+  cfs_place(p);
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -309,6 +376,7 @@ kfork(void)
 
   acquire(&np->lock);
   np->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+  cfs_place(np);
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -630,6 +698,80 @@ scheduler(void)
     if (retry)
       continue;
 
+#elif defined(SCHED_CFS)
+
+    cfs_refresh_min();
+
+    int best_index = -1;
+    int best_pid = -1;
+    int best_weight = 0;
+    uint64 best_vruntime = 0;
+    int total_weight = 0;
+
+    for (int i = 0; i < NPROC; i++) {
+      struct proc *candidate = &proc[i];
+
+      acquire(&candidate->lock);
+
+      if (candidate->state == RUNNABLE ||
+          candidate->state == RUNNING)
+        total_weight += candidate->weight;
+
+      if (candidate->state == RUNNABLE) {
+
+        if (best_index == -1 ||
+            candidate->vruntime < best_vruntime ||
+            (candidate->vruntime == best_vruntime &&
+             candidate->pid < best_pid)) {
+
+          best_index = i;
+          best_pid = candidate->pid;
+          best_weight = candidate->weight;
+          best_vruntime = candidate->vruntime;
+        }
+      }
+
+      release(&candidate->lock);
+    }
+
+    if (best_index != -1) {
+
+      p = &proc[best_index];
+
+      acquire(&p->lock);
+
+      if (p->state != RUNNABLE ||
+          p->pid != best_pid ||
+          p->weight != best_weight ||
+          p->vruntime != best_vruntime) {
+
+        release(&p->lock);
+        continue;
+      }
+
+      int slice = CFS_PERIOD * p->weight / total_weight;
+
+      if (slice < CFS_MIN_GRAN)
+        slice = CFS_MIN_GRAN;
+
+      p->cfs_slice = slice;
+      p->quantum_ticks = 0;
+      p->waiting_time = 0;
+
+      p->state = RUNNING;
+
+      c->proc = p;
+
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+
+      release(&p->lock);
+
+      found = 1;
+    }
+
 #else
 
     for (p = proc; p < &proc[NPROC]; p++) {
@@ -697,6 +839,7 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+  cfs_place(p);
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -783,6 +926,7 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+        cfs_place(p);
         p->state = RUNNABLE;
       }
     }
@@ -808,6 +952,7 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->arrival_time = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+        cfs_place(p);
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -894,7 +1039,13 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
+#if defined(SCHED_CFS)
+    printk("%d %s %s nice=%d weight=%d vruntime=%lu",
+           p->pid, state, p->name,
+           p->nice, p->weight, p->vruntime);
+#else
     printk("%d %s %s", p->pid, state, p->name);
+#endif
     printk("\n");
   }
 }
@@ -995,6 +1146,30 @@ sched_timer_tick(void)
   release(&p->lock);
 
   return should_yield;
+
+#elif defined(SCHED_CFS)
+
+  struct proc *p = myproc();
+  int should_yield;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+
+  p->vruntime +=
+      ((uint64)DEFAULT_WEIGHT * CFS_SCALE) / p->weight;
+
+  p->quantum_ticks++;
+
+  should_yield = p->quantum_ticks >= p->cfs_slice;
+
+  release(&p->lock);
+
+  cfs_refresh_min();
+
+  return should_yield;
+
 #else
   return 1;
 #endif
@@ -1049,6 +1224,45 @@ setburst(int pid, int burst, int confidence)
 
       p->burst_time = burst;
       p->confidence = confidence;
+
+      release(&p->lock);
+      return 0;
+    }
+
+    release(&p->lock);
+  }
+
+  return -1;
+}
+
+static const int nice_weights[40] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906,
+  3121, 2501, 1991, 1586, 1277,
+  1024, 820, 655, 526, 423,
+  335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45,
+  36, 29, 23, 18, 15
+};
+
+int
+setnice(int pid, int nice)
+{
+  struct proc *p;
+
+  if (pid <= 0 || nice < NICE_MIN || nice > NICE_MAX)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->pid == pid &&
+        p->state != UNUSED &&
+        p->state != ZOMBIE) {
+
+      p->nice = nice;
+      p->weight = nice_weights[nice - NICE_MIN];
 
       release(&p->lock);
       return 0;

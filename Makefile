@@ -140,6 +140,7 @@ UPROGS=\
         $U/_ps\
         $U/_getprocstest\
 	$U/_mlfqtest\
+	$U/_cfstest\
 	$U/_cat\
 	$U/_echo\
 	$U/_forktest\

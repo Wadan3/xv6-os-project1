@@ -53,3 +53,5 @@ void free(void *);
 
 int getprocs(struct pinfo *, int);
 int setburst(int, int, int);
+
+int setnice(int, int);

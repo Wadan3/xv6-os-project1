@@ -22,3 +22,12 @@
 
 #define DEFAULT_BURST 2
 #define DEFAULT_CONFIDENCE 50
+
+// CFS scheduling parameters
+#define NICE_MIN          -20
+#define NICE_MAX           19
+#define DEFAULT_NICE        0
+#define DEFAULT_WEIGHT   1024
+#define CFS_PERIOD         12
+#define CFS_MIN_GRAN        2
+#define CFS_SCALE        1000
